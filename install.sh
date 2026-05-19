@@ -41,7 +41,7 @@ else
 fi
 
 # Check if INSTALL_DIR is on PATH
-if ! echo "${PATH}" | grep -q "${INSTALL_DIR}"; then
+if ! printf '%s\n' "${PATH}" | tr ':' '\n' | grep -Fxq "${INSTALL_DIR}"; then
   echo ""
   echo "  ⚠ ${INSTALL_DIR} is not on your PATH."
   echo "  Add this to your ~/.bashrc or ~/.zshrc:"

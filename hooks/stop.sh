@@ -9,4 +9,4 @@
 
 set -euo pipefail
 
-exec "${HOME}/.local/bin/link" send --hook Stop
+exec "$(command -v link)" send --hook Stop
