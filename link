@@ -1,0 +1,279 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+LINK_VERSION="0.1.0"
+LINK_CONFIG_DIR="${HOME}/.link"
+LINK_CONFIG_FILE="${LINK_CONFIG_DIR}/config"
+
+# ---------------------------------------------------------------------------
+# Config loading
+# ---------------------------------------------------------------------------
+
+_link_load_config() {
+  # Load project-level config first (lowest priority)
+  if [[ -f ".link/config" ]]; then
+    # shellcheck source=/dev/null
+    source ".link/config"
+  fi
+  # Load user-level config (overrides project)
+  if [[ -f "${LINK_CONFIG_FILE}" ]]; then
+    # shellcheck source=/dev/null
+    source "${LINK_CONFIG_FILE}"
+  fi
+  # Env vars override everything (set in shell or Claude Code session settings)
+
+  LINK_SLACK_WEBHOOK_URL="${LINK_SLACK_WEBHOOK_URL:-}"
+  LINK_SLACK_CHANNEL="${LINK_SLACK_CHANNEL:-}"
+  LINK_SLACK_USERNAME="${LINK_SLACK_USERNAME:-Link}"
+  LINK_SLACK_ICON="${LINK_SLACK_ICON:-:link:}"
+  LINK_BACKENDS="${LINK_BACKENDS:-slack}"
+  LINK_DEBUG="${LINK_DEBUG:-false}"
+}
+
+_link_log() {
+  if [[ "${LINK_DEBUG}" == "true" ]]; then
+    echo "[link] $*" >&2
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# Slack backend
+# ---------------------------------------------------------------------------
+
+_link_send_slack() {
+  local message="$1"
+
+  if [[ -z "${LINK_SLACK_WEBHOOK_URL}" ]]; then
+    echo "link: LINK_SLACK_WEBHOOK_URL is not set. Run: link config set LINK_SLACK_WEBHOOK_URL <url>" >&2
+    return 1
+  fi
+
+  local payload
+  payload=$(printf '{"username":"%s","icon_emoji":"%s","text":"%s"}' \
+    "${LINK_SLACK_USERNAME}" \
+    "${LINK_SLACK_ICON}" \
+    "$(echo "$message" | sed 's/"/\\"/g')")
+
+  if [[ -n "${LINK_SLACK_CHANNEL}" ]]; then
+    payload=$(printf '{"username":"%s","icon_emoji":"%s","channel":"%s","text":"%s"}' \
+      "${LINK_SLACK_USERNAME}" \
+      "${LINK_SLACK_ICON}" \
+      "${LINK_SLACK_CHANNEL}" \
+      "$(echo "$message" | sed 's/"/\\"/g')")
+  fi
+
+  _link_log "Sending to Slack: ${message}"
+
+  local response
+  response=$(curl -s -o /dev/null -w "%{http_code}" \
+    -X POST "${LINK_SLACK_WEBHOOK_URL}" \
+    -H "Content-Type: application/json" \
+    -d "${payload}")
+
+  if [[ "${response}" != "200" ]]; then
+    echo "link: Slack returned HTTP ${response}" >&2
+    return 1
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# Backend dispatch
+# ---------------------------------------------------------------------------
+
+_link_send_to_backends() {
+  local message="$1"
+  local IFS=','
+  read -ra backends <<< "${LINK_BACKENDS:-slack}"
+  for backend in "${backends[@]}"; do
+    case "${backend}" in
+      slack)    _link_send_slack "${message}" ;;
+      *)        echo "link: unknown backend '${backend}'" >&2 ;;
+    esac
+  done
+}
+
+# ---------------------------------------------------------------------------
+# Subcommands
+# ---------------------------------------------------------------------------
+
+cmd_send() {
+  local hook_mode=false
+  local message=""
+
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --hook)
+        hook_mode=true
+        shift
+        # read session context from stdin (Claude Code hook payload)
+        if [[ -t 0 ]]; then
+          # no stdin in interactive mode, just send as-is
+          :
+        else
+          local payload
+          payload=$(cat)
+          local session_id
+          session_id=$(echo "${payload}" | grep -o '"session_id":"[^"]*"' | cut -d'"' -f4 || echo "")
+          local hook_event
+          hook_event=$(echo "${payload}" | grep -o '"hook_event_name":"[^"]*"' | cut -d'"' -f4 || echo "")
+          local stop_hook_active
+          stop_hook_active=$(echo "${payload}" | grep -o '"stop_hook_active":[^,}]*' | cut -d':' -f2 | tr -d ' ' || echo "false")
+
+          # Prevent recursion
+          if [[ "${stop_hook_active}" == "true" ]]; then
+            _link_log "stop_hook_active=true, skipping to prevent recursion"
+            exit 0
+          fi
+
+          if [[ -n "${session_id}" ]]; then
+            message="Claude session finished"
+            [[ -n "${hook_event}" ]] && message="Claude [${hook_event}] — session ${session_id:0:8}"
+          fi
+        fi
+        ;;
+      *)
+        message="${message:+${message} }$1"
+        shift
+        ;;
+    esac
+  done
+
+  if [[ -z "${message}" ]]; then
+    echo "link: message required. Usage: link send \"your message\"" >&2
+    exit 1
+  fi
+
+  _link_send_to_backends "${message}"
+}
+
+cmd_test() {
+  local hostname
+  hostname=$(hostname 2>/dev/null || echo "unknown")
+  _link_send_to_backends "Link test from ${hostname} — everything is working!"
+  echo "link: test message sent"
+}
+
+cmd_config() {
+  local subcmd="${1:-show}"
+  shift || true
+
+  case "${subcmd}" in
+    show)
+      echo "Config file : ${LINK_CONFIG_FILE}"
+      echo "LINK_SLACK_WEBHOOK_URL : ${LINK_SLACK_WEBHOOK_URL:-(not set)}"
+      echo "LINK_SLACK_CHANNEL     : ${LINK_SLACK_CHANNEL:-(default)}"
+      echo "LINK_SLACK_USERNAME    : ${LINK_SLACK_USERNAME}"
+      echo "LINK_SLACK_ICON        : ${LINK_SLACK_ICON}"
+      echo "LINK_BACKENDS          : ${LINK_BACKENDS}"
+      echo "LINK_DEBUG             : ${LINK_DEBUG}"
+      ;;
+    set)
+      local key="${1:-}"
+      local value="${2:-}"
+      if [[ -z "${key}" || -z "${value}" ]]; then
+        echo "Usage: link config set KEY VALUE" >&2
+        exit 1
+      fi
+      mkdir -p "${LINK_CONFIG_DIR}"
+      touch "${LINK_CONFIG_FILE}"
+      if grep -q "^${key}=" "${LINK_CONFIG_FILE}" 2>/dev/null; then
+        sed -i "s|^${key}=.*|${key}=\"${value}\"|" "${LINK_CONFIG_FILE}"
+      else
+        echo "${key}=\"${value}\"" >> "${LINK_CONFIG_FILE}"
+      fi
+      echo "link: set ${key} in ${LINK_CONFIG_FILE}"
+      ;;
+    install-hooks)
+      local write_mode=false
+      [[ "${1:-}" == "--write" ]] && write_mode=true
+
+      local fragment
+      fragment=$(cat <<'EOF'
+{
+  "hooks": {
+    "Stop": [
+      {
+        "matcher": "",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "~/.local/bin/link send --hook Stop"
+          }
+        ]
+      }
+    ]
+  }
+}
+EOF
+)
+      if [[ "${write_mode}" == "true" ]]; then
+        local settings_file="${HOME}/.claude/settings.json"
+        if [[ ! -f "${settings_file}" ]]; then
+          echo "${fragment}" > "${settings_file}"
+          echo "link: wrote hooks to ${settings_file}"
+        else
+          echo "link: ${settings_file} already exists — paste this fragment manually:" >&2
+          echo "${fragment}"
+        fi
+      else
+        echo "Paste this into ~/.claude/settings.json (merge with existing hooks if any):"
+        echo ""
+        echo "${fragment}"
+      fi
+      ;;
+    *)
+      echo "Usage: link config [show|set KEY VALUE|install-hooks [--write]]" >&2
+      exit 1
+      ;;
+  esac
+}
+
+cmd_version() {
+  echo "link ${LINK_VERSION}"
+}
+
+cmd_help() {
+  cat <<EOF
+link — send notifications from Claude Code sessions to Slack
+
+Usage:
+  link send "message"              Send a message to configured backends
+  link send --hook Stop            Hook mode: reads Claude Code JSON from stdin
+  link test                        Send a test message to verify config
+  link config show                 Show resolved configuration
+  link config set KEY VALUE        Set a config value in ~/.link/config
+  link config install-hooks        Print Claude Code settings.json fragment
+  link config install-hooks --write  Write hooks to ~/.claude/settings.json
+  link version                     Show version
+  link help                        Show this help
+
+Setup:
+  1. Get a Slack Incoming Webhook URL from https://api.slack.com/apps
+  2. link config set LINK_SLACK_WEBHOOK_URL "https://hooks.slack.com/..."
+  3. link test
+  4. link config install-hooks --write
+
+Config file: ~/.link/config
+EOF
+}
+
+# ---------------------------------------------------------------------------
+# Entry point
+# ---------------------------------------------------------------------------
+
+_link_load_config
+
+subcommand="${1:-help}"
+shift || true
+
+case "${subcommand}" in
+  send)    cmd_send "$@" ;;
+  test)    cmd_test ;;
+  config)  cmd_config "$@" ;;
+  version) cmd_version ;;
+  help|--help|-h) cmd_help ;;
+  *)
+    echo "link: unknown command '${subcommand}'. Run 'link help' for usage." >&2
+    exit 1
+    ;;
+esac
