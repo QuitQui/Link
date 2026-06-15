@@ -17,4 +17,4 @@ reviews:
     shellcheck:
       enabled: true           # this repo is a shell tool
 chat:
-  auto_reply: true
+  auto_reply: false           # require explicit @coderabbitai mention
