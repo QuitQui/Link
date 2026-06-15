@@ -177,7 +177,15 @@ cmd_config() {
       mkdir -p "${LINK_CONFIG_DIR}"
       touch "${LINK_CONFIG_FILE}"
       if grep -q "^${key}=" "${LINK_CONFIG_FILE}" 2>/dev/null; then
-        sed -i "s|^${key}=.*|${key}=\"${value}\"|" "${LINK_CONFIG_FILE}"
+        # Escape characters that are special in a sed replacement (\, &, |).
+        local escaped_value
+        escaped_value=$(printf '%s' "${value}" | sed -e 's/[\\&|]/\\&/g')
+        # Write through a temp file instead of `sed -i`: GNU sed wants `-i`
+        # with no argument while BSD/macOS sed requires `-i ''`, so `sed -i`
+        # silently fails on macOS. A temp file is portable across both.
+        local tmp
+        tmp=$(mktemp)
+        sed "s|^${key}=.*|${key}=\"${escaped_value}\"|" "${LINK_CONFIG_FILE}" > "${tmp}" && mv "${tmp}" "${LINK_CONFIG_FILE}"
       else
         echo "${key}=\"${value}\"" >> "${LINK_CONFIG_FILE}"
       fi
