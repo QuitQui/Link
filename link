@@ -179,13 +179,22 @@ cmd_config() {
       if grep -q "^${key}=" "${LINK_CONFIG_FILE}" 2>/dev/null; then
         # Escape characters that are special in a sed replacement (\, &, |).
         local escaped_value
-        escaped_value=$(printf '%s' "${value}" | sed -e 's/[\\&|]/\\&/g')
+        escaped_value="${value//\\/\\\\}"
+        escaped_value="${escaped_value//&/\\&}"
+        escaped_value="${escaped_value//|/\\|}"
         # Write through a temp file instead of `sed -i`: GNU sed wants `-i`
         # with no argument while BSD/macOS sed requires `-i ''`, so `sed -i`
         # silently fails on macOS. A temp file is portable across both.
         local tmp
         tmp=$(mktemp)
-        sed "s|^${key}=.*|${key}=\"${escaped_value}\"|" "${LINK_CONFIG_FILE}" > "${tmp}" && mv "${tmp}" "${LINK_CONFIG_FILE}"
+        if sed "s|^${key}=.*|${key}=\"${escaped_value}\"|" "${LINK_CONFIG_FILE}" > "${tmp}"; then
+          # Overwrite file contents in place to preserve symlink targets and metadata.
+          cat "${tmp}" > "${LINK_CONFIG_FILE}"
+          rm -f "${tmp}"
+        else
+          rm -f "${tmp}"
+          exit 1
+        fi
       else
         echo "${key}=\"${value}\"" >> "${LINK_CONFIG_FILE}"
       fi

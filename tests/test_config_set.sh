@@ -42,4 +42,17 @@ bash "${LINK}" config set LINK_SLACK_WEBHOOK_URL "${URL}" >/dev/null
   || fail "special-char value mangled: got '$(get LINK_SLACK_WEBHOOK_URL)'"
 pass "special-char value preserved through update"
 
+# 4. Symlinked config file should stay a symlink after updating an existing key.
+rm -rf "${HOME}/.link"
+mkdir -p "${HOME}/dotfiles"
+cat > "${HOME}/dotfiles/config" <<'EOF'
+LINK_SLACK_USERNAME="SymlinkedOld"
+EOF
+mkdir -p "${HOME}/.link"
+ln -s "${HOME}/dotfiles/config" "${HOME}/.link/config"
+bash "${LINK}" config set LINK_SLACK_USERNAME "SymlinkedNew" >/dev/null
+[[ -L "${HOME}/.link/config" ]] || fail "symlinked config was replaced with regular file"
+[[ "$(get LINK_SLACK_USERNAME)" == "SymlinkedNew" ]] || fail "symlinked config key not updated"
+pass "symlinked config preserved and updated"
+
 echo "All tests passed."
